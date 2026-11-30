@@ -7,6 +7,8 @@ from unittest.mock import patch, MagicMock, call
 from pymongo.command_cursor import CommandCursor
 from pymongo.cursor import Cursor
 
+from tests.mock_tests.lifecycle_support import RegistryIsolation
+
 from djongo.base import DatabaseWrapper
 from djongo.sql2mongo.query import Query
 
@@ -2322,7 +2324,7 @@ class TestQueryAndOr(ResultQuery):
         conn.reset_mock()
 
 
-class TestDatabaseWrapper(TestCase):
+class TestDatabaseWrapper(RegistryIsolation, TestCase):
     """Test cases for connection attempts"""
 
     def test_empty_connection_params(self):
@@ -2357,7 +2359,7 @@ class TestDatabaseWrapper(TestCase):
 
     @patch('djongo.database.MongoClient')
     def test_connection(self, mocked_mongoclient):
-        settings_dict = MagicMock(dict)
+        settings_dict = {'NAME': 'test', 'CLIENT': {'host': 'localhost'}}
         wrapper = DatabaseWrapper(settings_dict)
 
         wrapper.get_new_connection(wrapper.get_connection_params())
