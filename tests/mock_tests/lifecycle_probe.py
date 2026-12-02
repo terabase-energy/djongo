@@ -19,7 +19,8 @@ if scenario in ('requests', 'gevent-early', 'gevent-late'):
 import gevent
 import pymongo
 from django.core.signals import request_finished, request_started
-from django.db import connections
+from django.db import connections, transaction
+from django.db.utils import ProgrammingError
 
 if scenario == 'atexit':
     with mock.patch.object(atexit, 'register') as register:
@@ -124,6 +125,70 @@ def main():
                         connection.cursor()
                     connection.close()
                     database.close_clients()
+        return
+    if scenario == 'fork-atomic':
+        if not hasattr(os, 'fork'):
+            print('SKIP: fork unavailable')
+            return
+        configure()
+        for raw in (False, True):
+            with mock.patch.object(database, 'MongoClient', side_effect=lambda **kwargs: mock.MagicMock()) as constructor:
+                connection = connections['default']
+                with transaction.atomic():
+                    with transaction.atomic():
+                        inherited = connection.client_connection
+                        owned = connection.transaction
+                        pid = os.fork()
+                        if pid == 0:
+                            try:
+                                for _ in range(2):
+                                    try:
+                                        if raw:
+                                            connection.client_connection
+                                        else:
+                                            connection.cursor()
+                                    except ProgrammingError:
+                                        pass
+                                    else:
+                                        raise AssertionError('Child reused an inherited atomic block')
+                                assert len(connection.atomic_blocks) == 2
+                                assert connection.closed_in_transaction
+                                assert connection.needs_rollback
+                                constructor.assert_called_once()
+                                inherited.close.assert_not_called()
+                                owned.session.end_session.assert_not_called()
+                            except BaseException:
+                                traceback.print_exc()
+                                os._exit(1)
+                    if pid == 0:
+                        try:
+                            connection.cursor()
+                        except ProgrammingError:
+                            pass
+                        else:
+                            os._exit(1)
+                if pid == 0:
+                    try:
+                        owned.session.end_session.assert_not_called()
+                        connection.cursor()
+                        assert not connection.in_atomic_block
+                        assert not connection.closed_in_transaction
+                        assert connection.djongo_connection.session is None
+                        assert constructor.call_count == 2
+                        assert connection.client_connection is not inherited
+                        owned.session.end_session.assert_not_called()
+                        with transaction.atomic():
+                            assert connection.transaction is not None
+                        os._exit(0)
+                    except BaseException:
+                        traceback.print_exc()
+                        os._exit(1)
+                _, status = os.waitpid(pid, 0)
+                assert os.waitstatus_to_exitcode(status) == 0
+                assert connection.client_connection is inherited
+                owned.session.end_session.assert_called_once()
+                connection.close()
+                database.close_clients()
         return
     raise ValueError(scenario)
 

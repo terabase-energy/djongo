@@ -1,5 +1,35 @@
 # IFR-561 implementation verification
 
+## PR #2 feedback verification, December 2, 2026
+
+Revalidated with the same Python/Django/PyMongo versions below and a fresh,
+disposable local MongoDB 6.0 primary/secondary replica set. No deployed service
+was changed.
+
+- `tox -e lifecycle`: **29 tests pass in each order**, including real-fork
+  probes that reject repeated child cursor/raw-client access inside nested
+  atomic blocks, recover after both blocks exit, and preserve the parent's
+  client/session. String read-preference settings match real PyMongo parsing;
+  invalid settings identify the option and alias. Both shutdown failures are
+  logged and all clients are attempted before the first error is raised.
+- `DJONGO_TEST_MONGODB_URI='mongodb://localhost:27081/?replicaSet=rsFeedback'
+  tox -e lifecycle-integration`: **10 tests pass**. The added regression proves
+  writes inside `atomic()` nested under `atomic(savepoint=False)` persist after
+  wrapper close. The extended ORM/native-manager test provokes a real duplicate
+  key error in `bulk_create()`, then verifies a native update persists outside
+  the exited atomic block. Existing rollback, relation, session isolation,
+  routing, socket and driver recovery checks also pass.
+- Both database regressions fail against the unchanged PR head `b7b440a`.
+  Targeted configuration, transaction, fork and shutdown-log regressions also
+  fail against that revision before the fixes.
+- `tox -e sql-regressions`: the **same 61 failures and 2 errors in normal
+  order, 62 failures and 2 errors in reverse**, with eight skips. Compared the
+  complete failing test identities against a fresh archive of `b7b440a`; both
+  sets are identical. The feedback fixes add three tests to the mock suite
+  (109 total); they do not repair the historical SQL expectations.
+
+The original implementation evidence below remains dated November 30.
+
 Validated locally on November 30, 2026. No application dependency was upgraded
 and no staging, production or DocumentDB operation was performed.
 

@@ -8,10 +8,17 @@ import os
 from logging import getLogger
 from logging.config import dictConfig
 
+from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.base.client import BaseDatabaseClient
 from django.db.utils import DatabaseError as DjangoDatabaseError
-from pymongo.read_preferences import make_read_preference
+from pymongo.common import (
+    validate_max_staleness,
+    validate_read_preference_mode,
+    validate_read_preference_tags,
+)
+from pymongo.errors import ConfigurationError
+from pymongo.read_preferences import make_read_preference, read_pref_mode_from_name
 
 from . import database as Database
 from .creation import DatabaseCreation
@@ -179,13 +186,23 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         staleness = connection_params.pop('maxStalenessSeconds', -1)
         preference = None
         if mode is not None or tags is not None or staleness != -1:
-            modes = ('primary', 'primaryPreferred', 'secondary',
-                     'secondaryPreferred', 'nearest')
             if mode is None:
                 mode = 'primary'
-            if mode not in modes:
-                raise DjangoDatabaseError('Invalid readPreference mode')
-            preference = make_read_preference(modes.index(mode), tags, staleness)
+            option = 'readPreference'
+            try:
+                mode = read_pref_mode_from_name(validate_read_preference_mode(option, mode))
+                option = 'readPreferenceTags'
+                if tags is not None:
+                    tags = validate_read_preference_tags(option, tags)
+                option = 'maxStalenessSeconds'
+                staleness = validate_max_staleness(option, staleness)
+                option = 'readPreference/readPreferenceTags/maxStalenessSeconds combination'
+                preference = make_read_preference(mode, tags, staleness)
+            except (ValueError, TypeError, ConfigurationError):
+                detail = ' (value %r)' % mode if option == 'readPreference' else ''
+                raise ImproperlyConfigured(
+                    "Invalid CLIENT option %s%s for database alias %r" % (option, detail, self.alias)
+                ) from None
         if self.djongo_connection is not None:
             self._close()
         self.client_connection = Database.connect(db=name, **connection_params)
@@ -197,14 +214,16 @@ class DatabaseWrapper(BaseDatabaseWrapper):
 
     @property
     def client_connection(self):
-        self._check_client_pid()
+        inherited = self._check_client_pid()
+        if inherited or self.closed_in_transaction:
+            self.ensure_connection()
         return self._client_connection
 
     @client_connection.setter
     def client_connection(self, value):
         self._client_connection = value
 
-    def _check_client_pid(self, reconnect=True):
+    def _check_client_pid(self):
         if getattr(self, '_client_pid', os.getpid()) != os.getpid():
             # Inherited sessions/handles must never be closed or used in a child.
             self._client_pid = os.getpid()
@@ -212,17 +231,19 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             self.connection = None
             self.djongo_connection = None
             self.transaction = None
-            self.in_atomic_block = False
-            self.savepoint_ids = []
-            self.atomic_blocks = []
-            self.needs_rollback = False
-            self.closed_in_transaction = False
             self.run_on_commit = []
-            if reconnect:
-                self.ensure_connection()
+            if self.in_atomic_block:
+                self.needs_rollback = True
+                self.closed_in_transaction = True
+            return True
+        return False
 
     def ensure_connection(self):
         self._check_client_pid()
+        # With autocommit disabled, Django leaves this flag set after a closed
+        # transaction exits. Only recover after every atomic block has unwound.
+        if self.closed_in_transaction and not self.atomic_blocks and not self.savepoint_ids:
+            self.in_atomic_block = False
         return super().ensure_connection()
 
     def _set_autocommit(self, autocommit):
@@ -251,29 +272,32 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         """
         Returns an active connection cursor to the database.
         """
-        self.validate_no_broken_transaction()
+        if self.in_atomic_block:
+            self.validate_no_broken_transaction()
         return Cursor(self.client_connection, self.connection, self.djongo_connection)
 
-    def _finish_transaction(self, error=None):
+    def _finish_transaction(self, exc_type=None):
+        self._check_client_pid()
         transaction = self.transaction
         self.transaction = None
         try:
             if transaction is not None:
-                transaction.__exit__(type(error) if error else None, error, None)
+                error = exc_type() if exc_type is not None else None
+                transaction.__exit__(exc_type, error, None)
         finally:
             if self.djongo_connection is not None:
                 self.djongo_connection.session = None
 
     def _close(self):
-        self._check_client_pid(reconnect=False)
+        self._check_client_pid()
         try:
-            self._finish_transaction(DjangoDatabaseError('Wrapper closed'))
+            self._finish_transaction(DjangoDatabaseError)
         finally:
             self.client_connection = None
             self.djongo_connection = None
 
     def _rollback(self):
-        self._finish_transaction(DjangoDatabaseError('Transaction rolled back'))
+        self._finish_transaction(DjangoDatabaseError)
 
     def _commit(self):
         self._finish_transaction()
@@ -284,10 +308,10 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             self.djongo_connection.session = self.transaction.session
 
     def _savepoint_commit(self, sid):
-        if not self.savepoint_ids:
+        if not any(self.savepoint_ids):
             self._finish_transaction()
 
     def _savepoint_rollback(self, sid):
-        self._finish_transaction(DjangoDatabaseError('Transaction rolled back'))
-        if self.savepoint_ids:
+        self._finish_transaction(DjangoDatabaseError)
+        if any(self.savepoint_ids):
             raise DjangoDatabaseError('MongoDB does not support partial rollback')

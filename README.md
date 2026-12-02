@@ -117,6 +117,9 @@ Raw clients are borrowed. Never call `close()` on them or use them as context
 managers. Reacquire handles through the wrapper after forking; retaining raw
 PyMongo handles across a fork is unsupported. Sessions, cursors, collection
 caches and transaction state remain local to their wrapper or operation.
+If a fork occurs inside an atomic block, child queries raise `ProgrammingError`
+until all inherited atomic blocks have exited. The next query then acquires a
+fresh client; the parent transaction and session remain untouched.
 
 After draining all work, worker shutdown hooks (Gunicorn `worker_exit`, Celery
 `worker_process_shutdown`) and isolated tests can explicitly release pools:

@@ -491,6 +491,19 @@ single-transaction nesting, and live database operations.
 
 ## Implementation
 
+- PR #2 review corrected transaction completion to ignore `None` entries in
+  `savepoint_ids`: these represent blocks opened with `savepoint=False`, not
+  active Mongo transactions. Inner completion commits or aborts when no real
+  savepoint remains. The native cursor guard applies only inside atomic blocks,
+  preserving native manager access after a failed bulk operation has exited.
+- After a fork inside an atomic block, inherited handles/session are discarded
+  without cleanup, while Django's atomic stack stays intact and is marked
+  closed and rollback-only. Child queries fail until the stack unwinds; the
+  next query reconnects. PID reset performs no I/O. Keyword read preferences
+  use PyMongo's own validators, preserving supported string tags/staleness and
+  reporting invalid options with the database alias. Shutdown logs every close
+  failure by PID and exception type, without connection settings or exception
+  messages, while still raising the first failure.
 - Approval was confirmed by Boris's November 24 `APPROVED` review on PR #1
   and the user's explicit instruction to implement, despite the absence of a
   `plan-approved` label. The reviewer additionally requested the alias pitfall

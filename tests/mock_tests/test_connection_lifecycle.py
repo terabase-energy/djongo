@@ -43,7 +43,7 @@ class LifecycleTests(RegistryIsolation, TestCase):
     def test_read_preferences_database_selection_and_copy(self):
         first = self.borrow(readPreference='primary')
         second = self.borrow('replica', name='events', readPreference='secondaryPreferred',
-                             readPreferenceTags=[{'region': 'west'}], maxStalenessSeconds=120)
+                             readPreferenceTags='region:west', maxStalenessSeconds='120')
         self.assertIs(first.client_connection, second.client_connection)
         self.assertEqual(first.connection.name, 'lifecycle')
         self.assertEqual(second.connection.name, 'events')
@@ -54,6 +54,29 @@ class LifecycleTests(RegistryIsolation, TestCase):
         self.assertIs(second.djongo_connection.cached_collections.db, second.connection)
         self.assertEqual(second.cursor().db_conn.read_preference, second.connection.read_preference)
         self.assertEqual(second.client_connection['events'].read_preference, ReadPreference.PRIMARY)
+
+    def test_read_preference_string_options_match_pymongo(self):
+        for tags in ('dc:ny,rack:1', ['dc:ny', '']):
+            with self.subTest(tags=tags):
+                connection = self.borrow(readPreference='secondaryPreferred',
+                                         readPreferenceTags=tags, maxStalenessSeconds='120')
+                client = database.MongoClient(connect=False, readPreference='secondaryPreferred',
+                                              readPreferenceTags=tags, maxStalenessSeconds='120')
+                self.addCleanup(client.close)
+                self.assertEqual(connection.connection.read_preference, client.read_preference)
+
+    @mock.patch('djongo.database.MongoClient')
+    def test_invalid_read_preferences_identify_option_and_alias(self, factory):
+        for option, value in [('readPreference', 'invalid'),
+                              ('readPreferenceTags', [{'dc': 'ny'}]),
+                              ('maxStalenessSeconds', 'invalid')]:
+            with self.subTest(option=option):
+                options = {'readPreference': 'secondaryPreferred', option: value}
+                with self.assertRaisesRegex(ImproperlyConfigured, option + ".*'replica'") as raised:
+                    self.borrow('replica', **options)
+                if option == 'readPreference':
+                    self.assertIn(repr(value), str(raised.exception))
+        factory.assert_not_called()
 
     def test_uri_read_preference_remains_part_of_identity(self):
         primary = self.borrow(host='mongodb://localhost/?readPreference=primary')
@@ -135,11 +158,14 @@ class LifecycleTests(RegistryIsolation, TestCase):
     def test_shutdown_attempts_all_closes_and_can_reconnect(self):
         clients = [mock.Mock(), mock.Mock()]
         clients[0].close.side_effect = RuntimeError('close failed')
+        clients[1].close.side_effect = RuntimeError('another close failed')
         with mock.patch('djongo.database.MongoClient', side_effect=clients):
             database.connect('a', host='a')
             database.connect('a', host='b')
-        with self.assertRaisesRegex(RuntimeError, 'close failed'):
-            database.close_clients()
+        with self.assertLogs('djongo.database', level='ERROR') as logs:
+            with self.assertRaisesRegex(RuntimeError, '^close failed$'):
+                database.close_clients()
+        self.assertEqual(len(logs.records), 2)
         for client in clients:
             client.close.assert_called_once()
         self.assertEqual(database.clients, {})
@@ -157,7 +183,7 @@ class LifecycleTests(RegistryIsolation, TestCase):
         factory.return_value.close.assert_not_called()
 
     def test_subprocess_probes(self):
-        for scenario in ('requests', 'gevent-early', 'gevent-late', 'fork', 'atexit'):
+        for scenario in ('requests', 'gevent-early', 'gevent-late', 'fork', 'fork-atomic', 'atexit'):
             with self.subTest(scenario=scenario):
                 result = subprocess.run([sys.executable, '-m', 'tests.mock_tests.lifecycle_probe', scenario],
                                         capture_output=True, text=True, timeout=30)
@@ -202,6 +228,23 @@ class TransactionTests(RegistryIsolation, TestCase):
                     with self.assertRaises(TransactionManagementError):
                         self.connection.cursor()
                 self.assertIsNone(self.connection.transaction)
+
+    def test_outer_without_savepoint_finishes_inner_transaction(self):
+        for fail in (False, True):
+            with self.subTest(fail=fail):
+                with transaction.atomic(savepoint=False):
+                    try:
+                        with transaction.atomic():
+                            owned = self.connection.transaction
+                            if fail:
+                                raise ValueError()
+                    except ValueError:
+                        pass
+                    self.assertIsNone(self.connection.transaction)
+                    self.assertIsNone(self.connection.djongo_connection.session)
+                    self.assertFalse(self.connection.needs_rollback)
+                self.assertEqual(owned.transaction.__exit__.call_args.args[0] is not None, fail)
+                self.assertEqual(owned.transaction.__exit__.call_args.args[1] is not None, fail)
 
     def test_close_cleans_session_even_when_abort_fails(self):
         owned = Transaction(self.connection.client_connection)

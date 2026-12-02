@@ -12,7 +12,7 @@ import time
 from unittest import TestCase, skipUnless
 
 import django
-from django.db import connections, models, transaction
+from django.db import DatabaseError, connections, models, transaction
 from django.db.transaction import TransactionManagementError
 from pymongo import MongoClient
 from pymongo.errors import AutoReconnect, WaitQueueTimeoutError
@@ -102,6 +102,14 @@ class ReplicaSetLifecycleTests(RegistryIsolation, TestCase):
         second.connection.records.insert_one({'_id': 3})
         first_cursor.close()
         self.assertEqual(second.connection.records.count_documents({}), 3)
+
+    def test_outer_without_savepoint_commits_inner_writes(self):
+        with transaction.atomic(savepoint=False):
+            with transaction.atomic():
+                self.write(1)
+            self.assertIsNone(self.connection.djongo_connection.session)
+        self.connection.close()
+        self.assertEqual(self.ids(), [1])
 
     def test_sessions_are_independent_when_one_wrapper_closes(self):
         second = self.borrow('other', name='ifr561_lifecycle', **self.connection.settings_dict['CLIENT'])
@@ -240,3 +248,12 @@ class ReplicaSetLifecycleTests(RegistryIsolation, TestCase):
             with self.assertRaises(TransactionManagementError):
                 Record.objects.mongo_update_one({'id': 1}, {'$set': {'value': 99}})
         self.assertEqual(Record.objects.get(id=1).value, 20)
+        # Django's bulk_create uses atomic(savepoint=False). After it exits,
+        # native manager calls must remain usable despite needs_rollback.
+        self.collection.create_index('id', unique=True)
+        with self.assertRaises(DatabaseError):
+            Record.objects.bulk_create([Record(id=1, value=50)])
+        self.assertFalse(self.connection.in_atomic_block)
+        self.assertTrue(self.connection.needs_rollback)
+        Record.objects.mongo_update_one({'id': 1}, {'$set': {'value': 60}})
+        self.assertEqual(self.collection.find_one({'id': 1})['value'], 60)

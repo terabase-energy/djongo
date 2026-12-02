@@ -91,6 +91,8 @@ def close_clients():
             client.close()
             logger.debug('MongoClient closed in PID %s: explicit shutdown', _pid)
         except Exception as exc:
+            logger.error('MongoClient close failed in PID %s: explicit shutdown (%s)',
+                         _pid, type(exc).__name__)
             if error is None:
                 error = exc
     if error is not None:
