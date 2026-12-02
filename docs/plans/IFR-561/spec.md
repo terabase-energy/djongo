@@ -488,3 +488,38 @@ single-transaction nesting, and live database operations.
   clients as well as ready replicas; verify both the live-process bounds and
   per-instance connection budget. Repeat independently for production. Local validation does not claim
   that deployment or live remediation occurred.
+
+## Implementation
+
+- PR #2 review corrected transaction completion to ignore `None` entries in
+  `savepoint_ids`: these represent blocks opened with `savepoint=False`, not
+  active Mongo transactions. Inner completion commits or aborts when no real
+  savepoint remains. The native cursor guard applies only inside atomic blocks,
+  preserving native manager access after a failed bulk operation has exited.
+- After a fork inside an atomic block, inherited handles/session are discarded
+  without cleanup, while Django's atomic stack stays intact and is marked
+  closed and rollback-only. Child queries fail until the stack unwinds; the
+  next query reconnects. PID reset performs no I/O. Keyword read preferences
+  use PyMongo's own validators, preserving supported string tags/staleness and
+  reporting invalid options with the database alias. Shutdown logs every close
+  failure by PID and exception type, without connection settings or exception
+  messages, while still raising the first failure.
+- Approval was confirmed by Boris's November 24 `APPROVED` review on PR #1
+  and the user's explicit instruction to implement, despite the absence of a
+  `plan-approved` label. The reviewer additionally requested the alias pitfall
+  in Construct backend's README and agent guidance. A companion documentation
+  change adds it to that repository's actual `README.md` and `AGENTS.md`;
+  backend application code and deployment remain outside this change.
+- The legacy SQL mock suite cannot satisfy the specified all-green gate on
+  the unchanged baseline: it has 61 failures and 2 errors in normal order,
+  and 62 failures and 2 errors in reversed order. The implementation has the
+  identical failing test identities in each order. The focused `lifecycle`
+  tox environment runs the lifecycle tests, collector tests and existing
+  wrapper tests in both orders; the full historical suite has a separate
+  `sql-regressions` tox environment that faithfully fails. Existing SQL
+  expectations are not rewritten as part of this lifecycle fix.
+- Real database verification uses an isolated local MongoDB 6.0 two-member
+  replica set, rather than only a single member, so secondary routing can be
+  observed on an actual secondary. The socket comparison still uses poll
+  monitoring and a pool limit of four. DocumentDB and fleet/staging acceptance
+  remain separate downstream gates. See [verification.md](verification.md).
