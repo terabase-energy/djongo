@@ -1,5 +1,54 @@
 # IFR-561 implementation verification
 
+## PR #2 second-review verification, December 7, 2026
+
+Validated the feedback fixes with the existing lifecycle runners and their
+pinned environment (Python 3.14.2, Django 5.2.9, PyMongo 4.15.5). No consuming
+application or deployed service was changed.
+
+- Atomic state is recovered before Django enters a new block after close/fork;
+  the first operation can be inside `atomic()`, without an intervening query.
+- Raw-client access after close inside an active block raises `ProgrammingError`.
+  The real-database regression confirms the aborted write does not persist and
+  the next atomic block commits normally.
+- The PID-aware atomic-state property resets inherited handles before Django
+  exits blocks, so a no-query child also unwinds safely. Probes cover both this
+  path and repeated child queries while inherited blocks remain open.
+- URI/keyword read preferences preserve PyMongo's merge and precedence rules,
+  including host lists, semicolon URI separators and mixed-case keyword names.
+  Keyword-only aliases still share pools while retaining handle-level routing.
+- Invalid tuple modes raise `ImproperlyConfigured`, combination errors retain
+  PyMongo's reason, each validator has its own error boundary, unsupported
+  options name the alias, and PID reset is named `_reset_after_fork`.
+  The redundant reset in transaction finalization was removed: public
+  commit/rollback inspect atomic state, savepoint methods ensure connection,
+  and close explicitly resets before cleanup.
+
+Results:
+
+- Existing focused runner command: **33 tests pass in normal order and 33 in
+  reverse order**, including fresh-interpreter real-fork/gevent probes.
+- Existing replica-set runner: **11 tests pass** against a disposable MongoDB
+  6.0 primary/secondary set, `mongodb://localhost:27091/?replicaSet=rsFeedback2`.
+  Both containers shared one network namespace with ports 27091/27092 published.
+  An initial attempt advertised Docker-only DNS names and failed server
+  selection; the corrected run and final rerun passed all tests.
+- Historical SQL regression suite: **61 failures / 2 errors** in normal order,
+  **62 failures / 2 errors** in reverse, eight skips. The complete failing-test
+  identity sets match fresh runs against actual PR target `django-5.2` at
+  `af720ea115397188e94f3a4e5824b75e525db484` in both orders.
+- New regressions fail against previous PR head `c0d497c`: the updated
+  lifecycle tests report six failures/eight errors, and the real-database
+  closed-block regression fails because raw-client access does not raise.
+- Compilation and whitespace checks pass.
+- Adversarial subagent review found two additional preference-compatibility
+  cases (semicolon URI separators and mixed-case keys); both were fixed and
+  independently rechecked. Final recheck reports no remaining findings.
+- A separate Claude security review reports no trust-boundary vulnerabilities;
+  it was read-only/source-only, not a full codebase audit.
+
+The earlier dated evidence below remains historical.
+
 ## PR #2 feedback verification, December 2, 2026
 
 Revalidated with the same Python/Django/PyMongo versions below and a fresh,

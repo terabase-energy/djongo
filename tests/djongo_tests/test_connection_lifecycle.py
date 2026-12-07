@@ -14,6 +14,7 @@ from unittest import TestCase, skipUnless
 import django
 from django.db import DatabaseError, connections, models, transaction
 from django.db.transaction import TransactionManagementError
+from django.db.utils import ProgrammingError
 from pymongo import MongoClient
 from pymongo.errors import AutoReconnect, WaitQueueTimeoutError
 
@@ -89,6 +90,19 @@ class ReplicaSetLifecycleTests(RegistryIsolation, TestCase):
         with transaction.atomic():
             self.write(8)
         self.assertEqual(self.ids(), [1, 2, 3, 8])
+
+    def test_close_inside_atomic_rejects_raw_access_and_recovers_in_atomic(self):
+        with transaction.atomic():
+            self.write(1)
+            self.connection.close()
+            with self.assertRaises(ProgrammingError):
+                self.connection.client_connection
+        self.assertEqual(self.ids(), [])
+        with transaction.atomic():
+            self.connection.cursor()
+            self.collection = self.connection.connection.records
+            self.write(2)
+        self.assertEqual(self.ids(), [2])
 
     def test_overlap_cursor_close_and_session_isolation(self):
         second = self.borrow('other', name='ifr561_lifecycle', **self.connection.settings_dict['CLIENT'])

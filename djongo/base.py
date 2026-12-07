@@ -11,7 +11,7 @@ from logging.config import dictConfig
 from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.base.client import BaseDatabaseClient
-from django.db.utils import DatabaseError as DjangoDatabaseError
+from django.db.utils import DatabaseError as DjangoDatabaseError, ProgrammingError
 from pymongo.common import (
     validate_max_staleness,
     validate_read_preference_mode,
@@ -19,6 +19,7 @@ from pymongo.common import (
 )
 from pymongo.errors import ConfigurationError
 from pymongo.read_preferences import make_read_preference, read_pref_mode_from_name
+from pymongo.uri_parser import split_options
 
 from . import database as Database
 from .creation import DatabaseCreation
@@ -178,34 +179,63 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         get_connection_params method.
         """
 
-        connection_params = connection_params.copy()
+        preference_keys = {key.lower(): key for key in (
+            'readPreference', 'readPreferenceTags', 'maxStalenessSeconds'
+        )}
+        connection_params = {
+            preference_keys.get(key.lower(), key): value
+            for key, value in connection_params.items()
+        }
         name = connection_params.pop('name')
         es = connection_params.pop('enforce_schema')
-        mode = connection_params.pop('readPreference', None)
-        tags = connection_params.pop('readPreferenceTags', None)
-        staleness = connection_params.pop('maxStalenessSeconds', -1)
         preference = None
-        if mode is not None or tags is not None or staleness != -1:
-            if mode is None:
-                mode = 'primary'
-            option = 'readPreference'
-            try:
-                mode = read_pref_mode_from_name(validate_read_preference_mode(option, mode))
-                option = 'readPreferenceTags'
-                if tags is not None:
-                    tags = validate_read_preference_tags(option, tags)
-                option = 'maxStalenessSeconds'
-                staleness = validate_max_staleness(option, staleness)
-                option = 'readPreference/readPreferenceTags/maxStalenessSeconds combination'
-                preference = make_read_preference(mode, tags, staleness)
-            except (ValueError, TypeError, ConfigurationError):
-                detail = ' (value %r)' % mode if option == 'readPreference' else ''
-                raise ImproperlyConfigured(
-                    "Invalid CLIENT option %s%s for database alias %r" % (option, detail, self.alias)
-                ) from None
+        # URI and keyword options must be merged by PyMongo, including keyword
+        # precedence. URI preferences remain part of the shared client identity.
+        host = connection_params.get('host', '')
+        hosts = [host] if isinstance(host, str) else (host or [])
+        uri_queries = (
+            uri.partition('?')[2] for uri in hosts
+            if isinstance(uri, str) and uri.startswith(('mongodb://', 'mongodb+srv://'))
+        )
+        uri_preference = any(
+            key.lower() in preference_keys
+            for query in uri_queries if query
+            for key in split_options(query, validate=False)
+        )
+        if not uri_preference:
+            mode = connection_params.pop('readPreference', None)
+            tags = connection_params.pop('readPreferenceTags', None)
+            staleness = connection_params.pop('maxStalenessSeconds', -1)
+            if mode is not None or tags is not None or staleness != -1:
+                mode = 'primary' if mode is None else mode
+                try:
+                    parsed_mode = read_pref_mode_from_name(validate_read_preference_mode('readPreference', mode))
+                except (ValueError, TypeError, ConfigurationError):
+                    raise ImproperlyConfigured(
+                        "Invalid CLIENT option readPreference (value %r) for database alias %r" % (mode, self.alias)
+                    ) from None
+                try:
+                    if tags is not None:
+                        tags = validate_read_preference_tags('readPreferenceTags', tags)
+                except (ValueError, TypeError, ConfigurationError):
+                    raise ImproperlyConfigured(
+                        "Invalid CLIENT option readPreferenceTags for database alias %r" % self.alias
+                    ) from None
+                try:
+                    staleness = validate_max_staleness('maxStalenessSeconds', staleness)
+                except (ValueError, TypeError, ConfigurationError):
+                    raise ImproperlyConfigured(
+                        "Invalid CLIENT option maxStalenessSeconds for database alias %r" % self.alias
+                    ) from None
+                try:
+                    preference = make_read_preference(parsed_mode, tags, staleness)
+                except (ValueError, TypeError, ConfigurationError) as exc:
+                    raise ImproperlyConfigured(
+                        "Invalid CLIENT read-preference combination for database alias %r: %s" % (self.alias, exc)
+                    ) from None
         if self.djongo_connection is not None:
             self._close()
-        self.client_connection = Database.connect(db=name, **connection_params)
+        self.client_connection = Database.connect(db=name, alias=self.alias, **connection_params)
         self._client_pid = os.getpid()
         options = {} if preference is None else {'read_preference': preference}
         database = self.client_connection.get_database(name, **options)
@@ -214,7 +244,9 @@ class DatabaseWrapper(BaseDatabaseWrapper):
 
     @property
     def client_connection(self):
-        inherited = self._check_client_pid()
+        inherited = self._reset_after_fork()
+        if self._client_connection is None and self.closed_in_transaction and self.in_atomic_block:
+            raise ProgrammingError('The connection was closed inside an atomic block.')
         if inherited or self.closed_in_transaction:
             self.ensure_connection()
         return self._client_connection
@@ -223,7 +255,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
     def client_connection(self, value):
         self._client_connection = value
 
-    def _check_client_pid(self):
+    def _reset_after_fork(self):
         if getattr(self, '_client_pid', os.getpid()) != os.getpid():
             # Inherited sessions/handles must never be closed or used in a child.
             self._client_pid = os.getpid()
@@ -232,18 +264,26 @@ class DatabaseWrapper(BaseDatabaseWrapper):
             self.djongo_connection = None
             self.transaction = None
             self.run_on_commit = []
-            if self.in_atomic_block:
+            if self._in_atomic_block:
                 self.needs_rollback = True
                 self.closed_in_transaction = True
             return True
         return False
 
+    @property
+    def in_atomic_block(self):
+        # Django reads this before entering/exiting Atomic, not just on queries.
+        self._reset_after_fork()
+        return self._in_atomic_block and not (
+            self.closed_in_transaction and not self.atomic_blocks and not self.savepoint_ids
+        )
+
+    @in_atomic_block.setter
+    def in_atomic_block(self, value):
+        self._in_atomic_block = value
+
     def ensure_connection(self):
-        self._check_client_pid()
-        # With autocommit disabled, Django leaves this flag set after a closed
-        # transaction exits. Only recover after every atomic block has unwound.
-        if self.closed_in_transaction and not self.atomic_blocks and not self.savepoint_ids:
-            self.in_atomic_block = False
+        self._reset_after_fork()
         return super().ensure_connection()
 
     def _set_autocommit(self, autocommit):
@@ -277,7 +317,6 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         return Cursor(self.client_connection, self.connection, self.djongo_connection)
 
     def _finish_transaction(self, exc_type=None):
-        self._check_client_pid()
         transaction = self.transaction
         self.transaction = None
         try:
@@ -289,7 +328,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
                 self.djongo_connection.session = None
 
     def _close(self):
-        self._check_client_pid()
+        self._reset_after_fork()
         try:
             self._finish_transaction(DjangoDatabaseError)
         finally:

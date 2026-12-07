@@ -9,6 +9,7 @@ from bson.tz_util import FixedOffset
 from django.core.exceptions import ImproperlyConfigured
 from django.db import connections, transaction
 from django.db.transaction import TransactionManagementError
+from django.db.utils import ProgrammingError
 from pymongo import ReadPreference
 
 from djongo import database
@@ -68,6 +69,7 @@ class LifecycleTests(RegistryIsolation, TestCase):
     @mock.patch('djongo.database.MongoClient')
     def test_invalid_read_preferences_identify_option_and_alias(self, factory):
         for option, value in [('readPreference', 'invalid'),
+                              ('readPreference', ('secondary', 'nearest')),
                               ('readPreferenceTags', [{'dc': 'ny'}]),
                               ('maxStalenessSeconds', 'invalid')]:
             with self.subTest(option=option):
@@ -76,6 +78,34 @@ class LifecycleTests(RegistryIsolation, TestCase):
                     self.borrow('replica', **options)
                 if option == 'readPreference':
                     self.assertIn(repr(value), str(raised.exception))
+        factory.assert_not_called()
+
+    def test_split_uri_read_preferences_match_pymongo(self):
+        cases = [
+            {'host': 'mongodb://localhost/?appName=lifecycle;readPreference=secondary', 'maxStalenessSeconds': 120},
+            {'readpreference': 'secondary', 'readPreferenceTags': 'dc:ny'},
+            {'readPreference': 'secondary', 'readpreferencetags': 'dc:ny'},
+            {'host': 'mongodb://localhost/?readPreference=secondary', 'readPreferenceTags': 'dc:ny'},
+            {'host': 'mongodb://localhost/?readPreference=secondary', 'maxStalenessSeconds': 120},
+            {'host': 'mongodb://localhost/?readPreferenceTags=dc:ny', 'readPreference': 'secondary'},
+            {'host': ['mongodb://localhost/?readPreference=secondary'], 'maxStalenessSeconds': '120'},
+            {'host': 'mongodb://localhost/?readPreference=secondary', 'readPreference': 'nearest'},
+        ]
+        for options in cases:
+            with self.subTest(options=options):
+                connection = self.borrow(**options)
+                client = database.MongoClient(connect=False, **options)
+                self.addCleanup(client.close)
+                self.assertEqual(connection.connection.read_preference, client.read_preference)
+
+    def test_invalid_read_preference_combination_keeps_reason(self):
+        with self.assertRaisesRegex(ImproperlyConfigured, "alias 'replica': Read preference primary cannot be combined with tags"):
+            self.borrow('replica', readPreference='primary', readPreferenceTags='dc:ny')
+
+    @mock.patch('djongo.database.MongoClient')
+    def test_unsupported_wrapper_option_identifies_alias(self, factory):
+        with self.assertRaisesRegex(ImproperlyConfigured, "event_listeners.*alias 'replica'"):
+            self.borrow('replica', event_listeners=[object()])
         factory.assert_not_called()
 
     def test_uri_read_preference_remains_part_of_identity(self):
@@ -105,7 +135,7 @@ class LifecycleTests(RegistryIsolation, TestCase):
             database.connect('a', maxPoolSize=value)
         self.assertNotEqual(database._freeze(1), database._freeze(True))
         before = factory.call_count
-        with self.assertRaisesRegex(ImproperlyConfigured, '^Unsupported CLIENT option: event_listeners$'):
+        with self.assertRaisesRegex(ImproperlyConfigured, "^Unsupported CLIENT option: event_listeners for database alias None$"):
             database.connect('a', event_listeners=[object()])
         self.assertEqual(factory.call_count, before)
 
@@ -129,7 +159,7 @@ class LifecycleTests(RegistryIsolation, TestCase):
         class Custom(tzinfo):
             __hash__ = None
         for value in (Custom(), object()):
-            with self.assertRaisesRegex(ImproperlyConfigured, '^Unsupported CLIENT option: tzinfo$'):
+            with self.assertRaisesRegex(ImproperlyConfigured, "^Unsupported CLIENT option: tzinfo for database alias None$"):
                 database.connect('a', tzinfo=value)
         factory.assert_not_called()
 
@@ -257,6 +287,21 @@ class TransactionTests(RegistryIsolation, TestCase):
         owned.__exit__(None, None, None)
         self.assertIsNone(self.connection.transaction)
         self.assertIsNone(self.connection.djongo_connection)
+
+    def test_closed_atomic_rejects_raw_client_and_next_atomic_recovers(self):
+        with transaction.atomic():
+            owned = self.connection.transaction
+            self.connection.close()
+            for _ in range(2):
+                with self.assertRaises(ProgrammingError):
+                    self.connection.client_connection
+            self.assertTrue(self.connection.in_atomic_block)
+            self.assertTrue(self.connection.needs_rollback)
+        owned.session.end_session.assert_called_once()
+        for _ in range(2):
+            with transaction.atomic():
+                self.connection.cursor()
+                self.assertIsNotNone(self.connection.djongo_connection.session)
 
     def test_commit_failure_ends_session_once_and_next_atomic_can_start(self):
         with self.assertRaisesRegex(RuntimeError, 'commit failed'):

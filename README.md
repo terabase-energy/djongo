@@ -119,7 +119,10 @@ PyMongo handles across a fork is unsupported. Sessions, cursors, collection
 caches and transaction state remain local to their wrapper or operation.
 If a fork occurs inside an atomic block, child queries raise `ProgrammingError`
 until all inherited atomic blocks have exited. The next query then acquires a
-fresh client; the parent transaction and session remain untouched.
+fresh client, including when that query is inside a new atomic block. Children
+that make no query can also unwind inherited blocks without error. The parent
+transaction and session remain untouched. Accessing a raw client after closing
+the wrapper inside an atomic block raises until that block has exited.
 
 After draining all work, worker shutdown hooks (Gunicorn `worker_exit`, Celery
 `worker_process_shutdown`) and isolated tests can explicitly release pools:

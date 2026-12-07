@@ -131,7 +131,7 @@ def main():
             print('SKIP: fork unavailable')
             return
         configure()
-        for raw in (False, True):
+        for raw in (False, True, None):
             with mock.patch.object(database, 'MongoClient', side_effect=lambda **kwargs: mock.MagicMock()) as constructor:
                 connection = connections['default']
                 with transaction.atomic():
@@ -141,7 +141,7 @@ def main():
                         pid = os.fork()
                         if pid == 0:
                             try:
-                                for _ in range(2):
+                                for _ in range(0 if raw is None else 2):
                                     try:
                                         if raw:
                                             connection.client_connection
@@ -151,16 +151,18 @@ def main():
                                         pass
                                     else:
                                         raise AssertionError('Child reused an inherited atomic block')
-                                assert len(connection.atomic_blocks) == 2
-                                assert connection.closed_in_transaction
-                                assert connection.needs_rollback
+                                if raw is not None:
+                                    assert len(connection.atomic_blocks) == 2
+                                    assert connection.in_atomic_block
+                                    assert connection.closed_in_transaction
+                                    assert connection.needs_rollback
                                 constructor.assert_called_once()
                                 inherited.close.assert_not_called()
                                 owned.session.end_session.assert_not_called()
                             except BaseException:
                                 traceback.print_exc()
                                 os._exit(1)
-                    if pid == 0:
+                    if pid == 0 and raw is not None:
                         try:
                             connection.cursor()
                         except ProgrammingError:
@@ -170,7 +172,9 @@ def main():
                 if pid == 0:
                     try:
                         owned.session.end_session.assert_not_called()
-                        connection.cursor()
+                        with transaction.atomic():
+                            connection.cursor()
+                            assert connection.transaction is not None
                         assert not connection.in_atomic_block
                         assert not connection.closed_in_transaction
                         assert connection.djongo_connection.session is None

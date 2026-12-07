@@ -49,7 +49,7 @@ def _freeze(value):
     raise ValueError
 
 
-def connect(db, **kwargs):
+def connect(db, *, alias=None, **kwargs):
     """Borrow a process-owned client. Database name does not affect identity."""
     _check_pid()
     kwargs['document_class'] = OrderedDict
@@ -59,7 +59,7 @@ def connect(db, **kwargs):
         try:
             key.append((option, _freeze(value)))
         except (ValueError, TypeError, AttributeError, RecursionError):
-            raise ImproperlyConfigured('Unsupported CLIENT option: %s' % option) from None
+            raise ImproperlyConfigured("Unsupported CLIENT option: %s for database alias %r" % (option, alias)) from None
     key = frozenset(key)
     with _lock:
         existing = clients.get(key)

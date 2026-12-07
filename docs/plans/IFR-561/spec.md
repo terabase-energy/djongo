@@ -499,7 +499,11 @@ single-transaction nesting, and live database operations.
 - After a fork inside an atomic block, inherited handles/session are discarded
   without cleanup, while Django's atomic stack stays intact and is marked
   closed and rollback-only. Child queries fail until the stack unwinds; the
-  next query reconnects. PID reset performs no I/O. Keyword read preferences
+  next query reconnects, including inside a new atomic block. Django reads the
+  PID-aware atomic-state property before block exit too, so no-query children
+  unwind safely. Raw-client access rejects a closed active block. PID reset
+  performs no I/O. URI and keyword preferences are merged by PyMongo when the
+  URI includes any preference option; otherwise keyword read preferences
   use PyMongo's own validators, preserving supported string tags/staleness and
   reporting invalid options with the database alias. Shutdown logs every close
   failure by PID and exception type, without connection settings or exception
