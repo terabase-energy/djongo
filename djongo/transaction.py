@@ -1,4 +1,4 @@
-from pymongo import WriteConcern
+from pymongo import ReadPreference, WriteConcern
 from pymongo.read_concern import ReadConcern
 
 
@@ -11,6 +11,7 @@ class Transaction:
         try:
             self.transaction = self.session.start_transaction(
                 read_concern=ReadConcern('snapshot'),
+                read_preference=ReadPreference.PRIMARY,
                 write_concern=WriteConcern(w='majority'))
         except BaseException:
             self._ended = True

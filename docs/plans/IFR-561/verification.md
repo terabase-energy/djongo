@@ -28,11 +28,13 @@ Results:
 
 - Existing focused runner command: **33 tests pass in normal order and 33 in
   reverse order**, including fresh-interpreter real-fork/gevent probes.
-- Existing replica-set runner: **11 tests pass** against a disposable MongoDB
+- Existing replica-set runner: **12 tests pass** against a disposable MongoDB
   6.0 primary/secondary set, `mongodb://localhost:27091/?replicaSet=rsFeedback2`.
   Both containers shared one network namespace with ports 27091/27092 published.
   An initial attempt advertised Docker-only DNS names and failed server
-  selection; the corrected run and final rerun passed all tests.
+  selection; corrected runs passed all tests. The final run adds transactional
+  reads/writes for URI-only, URI-plus-keyword and keyword-only non-primary
+  preferences, with transactions explicitly routed to primary.
 - Historical SQL regression suite: **61 failures / 2 errors** in normal order,
   **62 failures / 2 errors** in reverse, eight skips. The complete failing-test
   identity sets match fresh runs against actual PR target `django-5.2` at
@@ -46,6 +48,13 @@ Results:
   independently rechecked. Final recheck reports no remaining findings.
 - A separate Claude security review reports no trust-boundary vulnerabilities;
   it was read-only/source-only, not a full codebase audit.
+- Claude's separate code review identified inherited non-primary transaction
+  routing and two documentation gaps. Transactions now explicitly select
+  primary; documentation distinguishes split-preference pool identity and
+  explicitly lists unsupported `read_preference` objects/`DriverInfo`.
+  The adversarial subagent independently verified this follow-up. Its real
+  database regression fails without the explicit-primary fix with PyMongo
+  `InvalidOperation` on transactional reads.
 
 The earlier dated evidence below remains historical.
 

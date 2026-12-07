@@ -38,6 +38,7 @@ class ReplicaSetLifecycleTests(RegistryIsolation, TestCase):
             'host': URI, 'maxPoolSize': 1, 'waitQueueTimeoutMS': 100,
             'serverSelectionTimeoutMS': 3000, 'serverMonitoringMode': 'poll',
         })
+        self.original_client_options = self.connection.settings_dict['CLIENT'].copy()
         self.connection.ensure_connection()
         self.db = self.connection.connection
         self.db.create_collection('records')
@@ -103,6 +104,26 @@ class ReplicaSetLifecycleTests(RegistryIsolation, TestCase):
             self.collection = self.connection.connection.records
             self.write(2)
         self.assertEqual(self.ids(), [2])
+
+    def test_transactions_use_primary_with_uri_and_keyword_preferences(self):
+        self.collection.insert_one({'_id': 1})
+        separator = '&' if '?' in URI else '?'
+        cases = [
+            {'host': URI + separator + 'readPreference=primary', 'readPreference': 'secondaryPreferred'},
+            {'host': URI + separator + 'readPreference=secondaryPreferred'},
+            {'host': URI, 'readPreference': 'secondaryPreferred'},
+        ]
+        for index, options in enumerate(cases, start=2):
+            with self.subTest(options=options):
+                self.connection.close()
+                self.connection.settings_dict['CLIENT'] = dict(self.original_client_options, **options)
+                self.connection.ensure_connection()
+                collection = self.connection.connection.records
+                with transaction.atomic():
+                    session = self.connection.djongo_connection.session
+                    self.assertEqual(collection.find_one({'_id': 1}, session=session)['_id'], 1)
+                    collection.insert_one({'_id': index}, session=session)
+                self.assertIn(index, self.ids())
 
     def test_overlap_cursor_close_and_session_isolation(self):
         second = self.borrow('other', name='ifr561_lifecycle', **self.connection.settings_dict['CLIENT'])

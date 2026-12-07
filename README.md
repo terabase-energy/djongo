@@ -93,8 +93,10 @@ Add a star, show some love :)
 Djongo retains one process-owned `MongoClient` for each effective set of client
 options. Django wrapper cleanup detaches the wrapper and ends its own session;
 it does not close the shared pool. Database names, schema enforcement and
-keyword read preferences do not create separate pools. A read preference inside
-a MongoDB URI remains part of that URI's client identity.
+keyword-only read preferences do not create separate pools. If a MongoDB URI
+contains any read-preference option, PyMongo merges the URI and keyword
+preferences together; both then remain part of the client identity and aliases
+with different keyword preferences can create separate pools.
 
 Use the wrapper's database handle to preserve alias routing:
 
@@ -154,15 +156,18 @@ Client options accept scalar strings, bytes, integers, floats, booleans, `None`,
 classes, and recursively nested dictionaries/lists/tuples of these values.
 Exact `datetime.timezone` and `bson.tz_util.FixedOffset` instances are supported
 with identity preserved across Django settings copies. Other timezone types
-and opaque objects (listeners, `TypeRegistry`, `ServerApi`, encryption options)
-raise `ImproperlyConfigured` naming only the option key. Register command
+and opaque objects (listeners, `TypeRegistry`, `ServerApi`, encryption options,
+`read_preference` objects and `DriverInfo` namedtuples) raise
+`ImproperlyConfigured` naming the option key and database alias. Use the string
+`readPreference` option instead of a `read_preference` object. Register command
 listeners globally using `pymongo.monitoring.register()` instead.
 
 MongoDB has no savepoints: nested Django `atomic()` blocks join the outer
 transaction. An inner rollback makes the whole transaction unusable until the
 outer block exits. Catching an inner exception does not permit partial commits;
 audit nested exception handling, including `get_or_create` races, when upgrading.
-The next transaction on the wrapper starts fresh after rollback.
+The next transaction on the wrapper starts fresh after rollback. Transactions
+always use primary routing, regardless of the alias's read preference.
 
 ### Lifecycle verification
 
