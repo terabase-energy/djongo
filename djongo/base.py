@@ -4,17 +4,26 @@ MongoDB database backend for Django
 
 # THIS FILE WAS CHANGED ON - 05 Sep 2022
 
-import traceback
-from collections import OrderedDict
+import os
 from logging import getLogger
+from logging.config import dictConfig
+
+from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.base.base import BaseDatabaseWrapper
 from django.db.backends.base.client import BaseDatabaseClient
-from logging.config import dictConfig
-from django.db.utils import Error
-from .creation import DatabaseCreation
+from django.db.utils import DatabaseError as DjangoDatabaseError, ProgrammingError
+from pymongo.common import (
+    validate_max_staleness,
+    validate_read_preference_mode,
+    validate_read_preference_tags,
+)
+from pymongo.errors import ConfigurationError
+from pymongo.read_preferences import make_read_preference, read_pref_mode_from_name
+from pymongo.uri_parser import split_options
+
 from . import database as Database
+from .creation import DatabaseCreation
 from .cursor import Cursor
-from .database import DatabaseError
 from .features import DatabaseFeatures
 from .introspection import DatabaseIntrospection
 from .operations import DatabaseOperations
@@ -123,7 +132,7 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         self.client_connection = None
         self.djongo_connection = None
         self.transaction = None
-        self.rollbacked = False
+        self._client_pid = os.getpid()
         super().__init__(*args, **kwargs)
 
     def is_usable(self):
@@ -170,24 +179,112 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         get_connection_params method.
         """
 
+        preference_keys = {key.lower(): key for key in (
+            'readPreference', 'readPreferenceTags', 'maxStalenessSeconds'
+        )}
+        connection_params = {
+            preference_keys.get(key.lower(), key): value
+            for key, value in connection_params.items()
+        }
         name = connection_params.pop('name')
         es = connection_params.pop('enforce_schema')
-
-        connection_params['document_class'] = OrderedDict
-        # connection_params['tz_aware'] = True
-        # To prevent leaving unclosed connections behind,
-        # client_conn must be closed before a new connection
-        # is created.
-        if self.client_connection is not None:
-            self.client_connection.close()
-            logger.debug('Existing MongoClient connection closed')
-
-        self.client_connection = Database.connect(db=name, **connection_params)
-        logger.debug('New Database connection')
-
-        database = self.client_connection[name]
+        preference = None
+        # URI and keyword options must be merged by PyMongo, including keyword
+        # precedence. URI preferences remain part of the shared client identity.
+        host = connection_params.get('host', '')
+        hosts = [host] if isinstance(host, str) else (host or [])
+        uri_queries = (
+            uri.partition('?')[2] for uri in hosts
+            if isinstance(uri, str) and uri.startswith(('mongodb://', 'mongodb+srv://'))
+        )
+        uri_preference = any(
+            key.lower() in preference_keys
+            for query in uri_queries if query
+            for key in split_options(query, validate=False)
+        )
+        if not uri_preference:
+            mode = connection_params.pop('readPreference', None)
+            tags = connection_params.pop('readPreferenceTags', None)
+            staleness = connection_params.pop('maxStalenessSeconds', -1)
+            if mode is not None or tags is not None or staleness != -1:
+                mode = 'primary' if mode is None else mode
+                try:
+                    parsed_mode = read_pref_mode_from_name(validate_read_preference_mode('readPreference', mode))
+                except (ValueError, TypeError, ConfigurationError):
+                    raise ImproperlyConfigured(
+                        "Invalid CLIENT option readPreference (value %r) for database alias %r" % (mode, self.alias)
+                    ) from None
+                try:
+                    if tags is not None:
+                        tags = validate_read_preference_tags('readPreferenceTags', tags)
+                except (ValueError, TypeError, ConfigurationError):
+                    raise ImproperlyConfigured(
+                        "Invalid CLIENT option readPreferenceTags for database alias %r" % self.alias
+                    ) from None
+                try:
+                    staleness = validate_max_staleness('maxStalenessSeconds', staleness)
+                except (ValueError, TypeError, ConfigurationError):
+                    raise ImproperlyConfigured(
+                        "Invalid CLIENT option maxStalenessSeconds for database alias %r" % self.alias
+                    ) from None
+                try:
+                    preference = make_read_preference(parsed_mode, tags, staleness)
+                except (ValueError, TypeError, ConfigurationError) as exc:
+                    raise ImproperlyConfigured(
+                        "Invalid CLIENT read-preference combination for database alias %r: %s" % (self.alias, exc)
+                    ) from None
+        if self.djongo_connection is not None:
+            self._close()
+        self.client_connection = Database.connect(db=name, alias=self.alias, **connection_params)
+        self._client_pid = os.getpid()
+        options = {} if preference is None else {'read_preference': preference}
+        database = self.client_connection.get_database(name, **options)
         self.djongo_connection = DjongoClient(database, es)
-        return self.client_connection[name]
+        return database
+
+    @property
+    def client_connection(self):
+        inherited = self._reset_after_fork()
+        if self._client_connection is None and self.closed_in_transaction and self.in_atomic_block:
+            raise ProgrammingError('The connection was closed inside an atomic block.')
+        if inherited or self.closed_in_transaction:
+            self.ensure_connection()
+        return self._client_connection
+
+    @client_connection.setter
+    def client_connection(self, value):
+        self._client_connection = value
+
+    def _reset_after_fork(self):
+        if getattr(self, '_client_pid', os.getpid()) != os.getpid():
+            # Inherited sessions/handles must never be closed or used in a child.
+            self._client_pid = os.getpid()
+            self._client_connection = None
+            self.connection = None
+            self.djongo_connection = None
+            self.transaction = None
+            self.run_on_commit = []
+            if self._in_atomic_block:
+                self.needs_rollback = True
+                self.closed_in_transaction = True
+            return True
+        return False
+
+    @property
+    def in_atomic_block(self):
+        # Django reads this before entering/exiting Atomic, not just on queries.
+        self._reset_after_fork()
+        return self._in_atomic_block and not (
+            self.closed_in_transaction and not self.atomic_blocks and not self.savepoint_ids
+        )
+
+    @in_atomic_block.setter
+    def in_atomic_block(self, value):
+        self._in_atomic_block = value
+
+    def ensure_connection(self):
+        self._reset_after_fork()
+        return super().ensure_connection()
 
     def _set_autocommit(self, autocommit):
         """
@@ -215,55 +312,45 @@ class DatabaseWrapper(BaseDatabaseWrapper):
         """
         Returns an active connection cursor to the database.
         """
+        if self.in_atomic_block:
+            self.validate_no_broken_transaction()
         return Cursor(self.client_connection, self.connection, self.djongo_connection)
 
+    def _finish_transaction(self, exc_type=None):
+        transaction = self.transaction
+        self.transaction = None
+        try:
+            if transaction is not None:
+                error = exc_type() if exc_type is not None else None
+                transaction.__exit__(exc_type, error, None)
+        finally:
+            if self.djongo_connection is not None:
+                self.djongo_connection.session = None
+
     def _close(self):
-        """
-        Closes the client connection to the database.
-        """
-        if self.connection is not None:
-            with self.wrap_database_errors:
-                self.connection.client.close()
-                logger.debug('MongoClient connection closed')
+        self._reset_after_fork()
+        try:
+            self._finish_transaction(DjangoDatabaseError)
+        finally:
+            self.client_connection = None
+            self.djongo_connection = None
 
     def _rollback(self):
-        raise Error
+        self._finish_transaction(DjangoDatabaseError)
 
     def _commit(self):
-        """
-        Commit routine
-
-        TODO: two phase commits are not supported yet.
-        """
-        pass
+        self._finish_transaction()
 
     def _savepoint(self, sid):
-        # add _savepoint method to work with Django's transactions
-        self.in_atomic_block = True
-        self.transaction = Transaction(self.client_connection)
-        connection_params = self.get_connection_params()
-
-        name = connection_params.pop('name')
-
-        # this will be used in sql2mongo/query.py as session parameter when using pymongo CRUD operations
-        self.djongo_connection.session = self.transaction.session
-        # this will be used in models/fields.py as session parameter when using pymongo CRUD operations
-        # in that file pymongo functions are prefixed with 'mongo_'
-        self.client_connection[name].__setattr__('session', self.transaction.session)
-
+        if self.transaction is None:
+            self.transaction = Transaction(self.client_connection)
+            self.djongo_connection.session = self.transaction.session
 
     def _savepoint_commit(self, sid):
-        # add _savepoint_commit method to work with Django's transactions
-        # this method is executed even if rollback is executed after it
-        connection_params = self.get_connection_params()
-        name = connection_params.pop('name')
-        if not self.rollbacked:
-            self.transaction.__exit__(None, None, traceback)
-        self.djongo_connection = DjongoClient(self.connection, self.get_connection_params().get('enforce_schema'))
-        self.client_connection[name].__setattr__('session', None)
+        if not any(self.savepoint_ids):
+            self._finish_transaction()
 
     def _savepoint_rollback(self, sid):
-        self.rollbacked = True
-        # We have to pass in some error, but it is not used anywhere as far as known
-        self.transaction.__exit__('DatabaseError', DatabaseError('Error in transaction; rollbacked'), traceback)
-
+        self._finish_transaction(DjangoDatabaseError)
+        if any(self.savepoint_ids):
+            raise DjangoDatabaseError('MongoDB does not support partial rollback')
